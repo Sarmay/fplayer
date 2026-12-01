@@ -1,3 +1,11 @@
+## 1.1.24
+* Add optional `FPanelLabels` to `fPanelBuilder` so all built-in panel texts can be localized (defaults unchanged).
+* Add three-zone double-tap gestures: left/right zones seek by `doubleTapSeekSeconds` (default 15s, `<= 0` disables) with on-screen hints, center zone toggles play/pause.
+* Add `onSelectVideo` callback so hosts can take over episode switching from the fullscreen episode list.
+* Add `topActions` to insert custom buttons into the top control bar (e.g. aspect ratio, sleep timer, PiP).
+* Add `hidePanel` to hide the whole control panel (e.g. in Android picture-in-picture mode).
+* Add widget tests for panel labels and controls.
+
 ## 1.1.23
 * Disable the Android native GLES snapshot path and detach the player surface before native release to avoid Mali renderer lifecycle crashes.
 * Serialize native snapshot renderer access with the vout mutex and fix partial EGL/window cleanup.

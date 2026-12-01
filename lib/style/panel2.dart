@@ -1,5 +1,42 @@
 part of fplayer;
 
+/// 可配置的播放器面板文本标签（默认中文，保持向后兼容）。
+class FPanelLabels {
+  final String subtitle;
+  final String subtitleOn;
+  final String subtitleOff;
+  final String speed;
+  final String screenshotSaved;
+  final String doubleSpeedPlaying;
+  final String bufferingPrefix;
+  final String loading;
+  final String playError;
+  final String refresh;
+  final String trialEndedTitle;
+  final String trialEndedSubtitle;
+  final String episodes;
+  final String rewindHint;
+  final String forwardHint;
+
+  const FPanelLabels({
+    this.subtitle = '字幕',
+    this.subtitleOn = '开',
+    this.subtitleOff = '关',
+    this.speed = '倍速',
+    this.screenshotSaved = '截图成功',
+    this.doubleSpeedPlaying = '2倍速播放中',
+    this.bufferingPrefix = '缓冲中',
+    this.loading = '加载中...',
+    this.playError = '播放异常！',
+    this.refresh = '刷新',
+    this.trialEndedTitle = '试看已结束',
+    this.trialEndedSubtitle = '购买后可观看完整视频',
+    this.episodes = '选集',
+    this.rewindHint = '-15s',
+    this.forwardHint = '+15s',
+  });
+}
+
 FPanelWidgetBuilder fPanelBuilder({
   Key? key,
   final bool fill = false,
@@ -77,6 +114,21 @@ FPanelWidgetBuilder fPanelBuilder({
 
   /// 试看结束回调
   final void Function()? onTipShow,
+
+  /// 可选面板文案配置
+  final FPanelLabels labels = const FPanelLabels(),
+
+  /// 全屏选集回调（传入时仅回传选中索引，由宿主接管切集）
+  final void Function(int index)? onSelectVideo,
+
+  /// 顶部控制栏扩展操作按钮（插入到 setting 按钮前）
+  final List<Widget>? topActions,
+
+  /// 左右三分屏双击快进/快退秒数（<= 0 时关闭）
+  final int doubleTapSeekSeconds = 15,
+
+  /// 是否隐藏整个控制面板（例如 Android 画中画模式）
+  final bool hidePanel = false,
 }) {
   return (
     FPlayer player,
@@ -120,6 +172,11 @@ FPanelWidgetBuilder fPanelBuilder({
       tipTime: tipTime,
       tipWidget: tipWidget,
       onTipShow: onTipShow,
+      labels: labels,
+      onSelectVideo: onSelectVideo,
+      topActions: topActions,
+      doubleTapSeekSeconds: doubleTapSeekSeconds,
+      hidePanel: hidePanel,
     );
   };
 }
@@ -170,6 +227,11 @@ class _FPanel2 extends StatefulWidget {
   final int tipTime;
   final Widget? tipWidget;
   final void Function()? onTipShow;
+  final FPanelLabels labels;
+  final void Function(int index)? onSelectVideo;
+  final List<Widget>? topActions;
+  final int doubleTapSeekSeconds;
+  final bool hidePanel;
 
   const _FPanel2({
     Key? key,
@@ -205,6 +267,11 @@ class _FPanel2 extends StatefulWidget {
     this.tipTime = -1,
     this.tipWidget,
     this.onTipShow,
+    this.labels = const FPanelLabels(),
+    this.onSelectVideo,
+    this.topActions,
+    this.doubleTapSeekSeconds = 15,
+    this.hidePanel = false,
   }) : assert(hideDuration > 0 && hideDuration < 10000),
        super(key: key);
 
@@ -250,6 +317,13 @@ class __FPanel2State extends State<_FPanel2> {
   bool hideResolution = true;
   int resolution = 0;
 
+  bool hideVideos = true;
+
+  double? _lastDoubleTapDx;
+  String? _doubleTapSeekHint;
+  bool _doubleTapSeekLeft = false;
+  Timer? _doubleTapHintTimer;
+
   bool longPress = false;
 
   /// 视频错误
@@ -277,7 +351,10 @@ class __FPanel2State extends State<_FPanel2> {
 
   Map<String, double> speedList = {"2.0": 2.0, "1.5": 1.5, "1.0": 1.0};
 
-  Map<String, bool> captionList = {"开": true, "关": false};
+  Map<String, bool> get captionList => {
+    widget.labels.subtitleOn: true,
+    widget.labels.subtitleOff: false,
+  };
 
   Map<String, ResolutionItem> resolutionList = {
     "1080P": ResolutionItem(
@@ -440,6 +517,7 @@ class __FPanel2State extends State<_FPanel2> {
   void dispose() {
     batteryTimer.cancel();
     _screenshotTimer?.cancel();
+    _doubleTapHintTimer?.cancel();
     _valController.close();
     _hideTimer?.cancel();
     _currentPosSubs?.cancel();
@@ -539,12 +617,14 @@ class __FPanel2State extends State<_FPanel2> {
       widget.onVideoStateChange?.call(valueState, _buffering);
     }
 
-    /// 播放完成是否播放下一集
+    /// 播放完成回调
     final isPlayCompleted = valueState == FState.completed;
     if (stateChanged && isPlayCompleted) {
-      if (widget.isVideos && widget.videoList!.length - 1 > widget.videoIndex) {
-        widget.onVideoEnd?.call();
-      } else {
+      widget.onVideoEnd?.call();
+      final items = widget.videoList;
+      if (!(widget.isVideos &&
+          items != null &&
+          items.length - 1 > widget.videoIndex)) {
         _isPlayCompleted = isPlayCompleted;
       }
     }
@@ -558,6 +638,7 @@ class __FPanel2State extends State<_FPanel2> {
         _hideStuff = true;
         hideSpeed = true;
         hideCaption = true;
+        hideVideos = true;
       });
     });
   }
@@ -571,6 +652,7 @@ class __FPanel2State extends State<_FPanel2> {
       if (_hideStuff == true) {
         hideSpeed = true;
         hideCaption = true;
+        hideVideos = true;
       }
     });
   }
@@ -691,10 +773,14 @@ class __FPanel2State extends State<_FPanel2> {
       widget.playNextVideoFun!.call();
       return;
     }
+    final items = widget.videoList;
+    if (items == null || widget.videoIndex + 1 >= items.length) {
+      return;
+    }
     await player.reset();
     try {
       await player.setDataSource(
-        widget.videoList![widget.videoIndex + 1].url,
+        items[widget.videoIndex + 1].url,
         autoPlay: true,
         showCover: true,
       );
@@ -704,7 +790,48 @@ class __FPanel2State extends State<_FPanel2> {
     }
   }
 
+  void _seekBySeconds(int deltaSeconds) {
+    final durMs = _duration.inMilliseconds;
+    if (durMs <= 0) return;
+    final target = (_currentPos.inMilliseconds + deltaSeconds * 1000).clamp(
+      0,
+      durMs,
+    );
+    setState(() {
+      _currentPos = Duration(milliseconds: target);
+      _doubleTapSeekLeft = deltaSeconds < 0;
+      _doubleTapSeekHint = deltaSeconds < 0
+          ? widget.labels.rewindHint
+          : widget.labels.forwardHint;
+    });
+    player.seekTo(target);
+    _doubleTapHintTimer?.cancel();
+    _doubleTapHintTimer = Timer(const Duration(milliseconds: 800), () {
+      if (!mounted) return;
+      setState(() {
+        _doubleTapSeekHint = null;
+      });
+    });
+  }
+
   void onDoubleTapFun() {
+    final durMs = _duration.inMilliseconds;
+    final width = panelWidth();
+    final dx = _lastDoubleTapDx;
+    _lastDoubleTapDx = null;
+    if (widget.doubleTapSeekSeconds > 0 &&
+        durMs > 0 &&
+        dx != null &&
+        width > 0) {
+      if (dx < width / 3) {
+        _seekBySeconds(-widget.doubleTapSeekSeconds);
+        return;
+      }
+      if (dx > width * 2 / 3) {
+        _seekBySeconds(widget.doubleTapSeekSeconds);
+        return;
+      }
+    }
     playOrPause();
   }
 
@@ -858,8 +985,27 @@ class __FPanel2State extends State<_FPanel2> {
   }
 
   Widget buildOptTextButton(BuildContext context, double height) {
+    final fullScreen = player.value.fullScreen;
+    final hasEpisodes =
+        fullScreen && widget.isVideos && (widget.videoList?.isNotEmpty ?? false);
     return Row(
       children: [
+        if (hasEpisodes)
+          TextButton(
+            onPressed: () {
+              _restartHideTimer();
+              setState(() {
+                hideCaption = true;
+                hideSpeed = true;
+                hideResolution = true;
+                hideVideos = !hideVideos;
+              });
+            },
+            child: Text(
+              widget.labels.episodes,
+              style: TextStyle(color: _color),
+            ),
+          ),
         if (widget.isCaption)
           TextButton(
             onPressed: () {
@@ -870,10 +1016,14 @@ class __FPanel2State extends State<_FPanel2> {
                 if (hideResolution == false) {
                   hideResolution = true;
                 }
+                hideVideos = true;
                 hideCaption = !hideCaption;
               });
             },
-            child: Text('字幕', style: TextStyle(color: _color)),
+            child: Text(
+              widget.labels.subtitle,
+              style: TextStyle(color: _color),
+            ),
           ),
         TextButton(
           onPressed: () {
@@ -884,10 +1034,11 @@ class __FPanel2State extends State<_FPanel2> {
               if (hideResolution == false) {
                 hideResolution = true;
               }
+              hideVideos = true;
               hideSpeed = !hideSpeed;
             });
           },
-          child: Text('倍速', style: TextStyle(color: _color)),
+          child: Text(widget.labels.speed, style: TextStyle(color: _color)),
         ),
         if (widget.isResolution)
           TextButton(
@@ -898,6 +1049,7 @@ class __FPanel2State extends State<_FPanel2> {
               if (hideSpeed == false) {
                 hideSpeed = true;
               }
+              hideVideos = true;
               hideResolution = !hideResolution;
             },
             child: Text('${resolution}P', style: TextStyle(color: _color)),
@@ -1121,6 +1273,7 @@ class __FPanel2State extends State<_FPanel2> {
                 buildTimeNow(),
                 buildPower(),
                 // buildNetConnect(),
+                ...?widget.topActions,
                 buildSetting(context),
               ],
             ),
@@ -1133,6 +1286,7 @@ class __FPanel2State extends State<_FPanel2> {
         children: <Widget>[
           // buildBack(context),
           Expanded(child: Container()),
+          ...?widget.topActions,
           buildSetting(context),
         ],
       );
@@ -1171,8 +1325,32 @@ class __FPanel2State extends State<_FPanel2> {
                 children: <Widget>[
                   buildPlayButton(context, height),
                   if (widget.isVideos &&
-                      widget.videoList!.length - 1 > widget.videoIndex)
+                      (widget.videoList?.length ?? 0) - 1 > widget.videoIndex)
                     buildPlayNextButton(context, height),
+                  if (widget.doubleTapSeekSeconds > 0) ...[
+                    IconButton(
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(
+                        minWidth: 34,
+                        minHeight: 36,
+                      ),
+                      iconSize: height * 0.72,
+                      icon: Icon(Icons.fast_rewind_rounded, color: _color),
+                      onPressed: () =>
+                          _seekBySeconds(-widget.doubleTapSeekSeconds),
+                    ),
+                    IconButton(
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(
+                        minWidth: 34,
+                        minHeight: 36,
+                      ),
+                      iconSize: height * 0.72,
+                      icon: Icon(Icons.fast_forward_rounded, color: _color),
+                      onPressed: () =>
+                          _seekBySeconds(widget.doubleTapSeekSeconds),
+                    ),
+                  ],
                   const Spacer(),
                   buildOptTextButton(context, height),
                   buildFullScreenButton(context, height),
@@ -1240,11 +1418,119 @@ class __FPanel2State extends State<_FPanel2> {
           color: const Color.fromRGBO(0, 0, 0, .2),
           borderRadius: BorderRadius.circular(5),
         ),
-        child: const Text(
-          "截图成功",
-          style: TextStyle(
+        child: Text(
+          widget.labels.screenshotSaved,
+          style: const TextStyle(
             color: Color.fromRGBO(255, 255, 255, .8),
             fontSize: 15,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildVideosDrawerWidget() {
+    final items = widget.videoList;
+    if (items == null || items.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    return Container(
+      width: 220,
+      decoration: BoxDecoration(
+        color: Colors.black87,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 6),
+      child: ListView.separated(
+        padding: EdgeInsets.zero,
+        itemCount: items.length,
+        separatorBuilder: (_, __) =>
+            const Divider(height: 1, color: Colors.white12),
+        itemBuilder: (BuildContext context, int index) {
+          final item = items[index];
+          final selected = index == widget.videoIndex;
+          final label = item.title.isNotEmpty ? item.title : '${index + 1}';
+          return InkWell(
+            onTap: () async {
+              setState(() {
+                hideVideos = true;
+              });
+              _restartHideTimer();
+              if (widget.onSelectVideo != null) {
+                widget.onSelectVideo!(index);
+                return;
+              }
+              if (item.url.isEmpty) return;
+              await player.reset();
+              try {
+                await player.setDataSource(
+                  item.url,
+                  autoPlay: true,
+                  showCover: true,
+                );
+              } catch (error) {
+                print("播放-异常: $error");
+              }
+            },
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+              decoration: BoxDecoration(
+                color: selected
+                    ? _color.withValues(alpha: 0.18)
+                    : Colors.transparent,
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: selected ? _color : Colors.white,
+                  fontSize: 14,
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildDoubleTapSeekHint() {
+    final hint = _doubleTapSeekHint;
+    if (hint == null || hint.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    return IgnorePointer(
+      child: Align(
+        alignment: _doubleTapSeekLeft
+            ? const Alignment(-0.55, 0)
+            : const Alignment(0.55, 0),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+          decoration: BoxDecoration(
+            color: const Color.fromRGBO(0, 0, 0, 0.55),
+            borderRadius: BorderRadius.circular(20),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (_doubleTapSeekLeft)
+                const Icon(Icons.fast_rewind_rounded, color: Colors.white, size: 18),
+              if (_doubleTapSeekLeft) const SizedBox(width: 4),
+              Text(
+                hint,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              if (!_doubleTapSeekLeft) const SizedBox(width: 4),
+              if (!_doubleTapSeekLeft)
+                const Icon(Icons.fast_forward_rounded, color: Colors.white, size: 18),
+            ],
           ),
         ),
       ),
@@ -1402,6 +1688,15 @@ class __FPanel2State extends State<_FPanel2> {
                   ),
                 ),
               ),
+              if (fullScreen &&
+                  !hideVideos &&
+                  (widget.videoList?.isNotEmpty ?? false))
+                Positioned(
+                  right: 12,
+                  top: 8,
+                  bottom: 8,
+                  child: _buildVideosDrawerWidget(),
+                ),
               if (!lock)
                 Align(alignment: Alignment.centerRight, child: rightWidget),
             ],
@@ -1445,9 +1740,9 @@ class __FPanel2State extends State<_FPanel2> {
           color: const Color.fromRGBO(0, 0, 0, .2),
           borderRadius: BorderRadius.circular(5),
         ),
-        child: const Text(
-          "2倍速播放中",
-          style: TextStyle(
+        child: Text(
+          widget.labels.doubleSpeedPlaying,
+          style: const TextStyle(
             color: Color.fromRGBO(255, 255, 255, .8),
             fontSize: 15,
           ),
@@ -1492,7 +1787,7 @@ class __FPanel2State extends State<_FPanel2> {
           ),
           const SizedBox(height: 10),
           Text(
-            "缓冲中 $_bufferingPro %",
+            "${widget.labels.bufferingPrefix} $_bufferingPro %",
             style: const TextStyle(
               color: Colors.white70,
               fontSize: 12,
@@ -1505,6 +1800,11 @@ class __FPanel2State extends State<_FPanel2> {
     return GestureDetector(
       onTap: onTapFun,
       behavior: HitTestBehavior.opaque,
+      onDoubleTapDown: widget.doubleTap && !lock
+          ? (TapDownDetails d) {
+              _lastDoubleTapDx = d.localPosition.dx;
+            }
+          : null,
       onDoubleTap: widget.doubleTap && !lock ? onDoubleTapFun : null,
       onLongPressUp: _playing && !lock ? onLongPressUpFun : null,
       onLongPress: _playing && !lock ? onLongPressFun : null,
@@ -1537,6 +1837,7 @@ class __FPanel2State extends State<_FPanel2> {
           Align(alignment: Alignment.center, child: videoLoading),
           Align(alignment: Alignment.center, child: screenshotMsg()),
           Align(alignment: Alignment.center, child: buildDragProgressTime()),
+          _buildDoubleTapSeekHint(),
         ],
       ),
     );
@@ -1754,9 +2055,9 @@ class __FPanel2State extends State<_FPanel2> {
                   ),
                 ),
                 const SizedBox(height: 10),
-                const Text(
-                  "加载中...",
-                  style: TextStyle(
+                Text(
+                  widget.labels.loading,
+                  style: const TextStyle(
                     color: Colors.white70,
                     fontSize: 12,
                     fontWeight: FontWeight.w600,
@@ -1786,7 +2087,7 @@ class __FPanel2State extends State<_FPanel2> {
                 ),
                 RichText(
                   text: TextSpan(
-                    text: "播放异常！",
+                    text: widget.labels.playError,
                     style: const TextStyle(
                       color: Colors.white70,
                       fontSize: 14,
@@ -1794,7 +2095,7 @@ class __FPanel2State extends State<_FPanel2> {
                     ),
                     children: <InlineSpan>[
                       TextSpan(
-                        text: "刷新",
+                        text: widget.labels.refresh,
                         style: TextStyle(color: _color),
                         recognizer: TapGestureRecognizer()
                           ..onTap = () {
@@ -1828,9 +2129,9 @@ class __FPanel2State extends State<_FPanel2> {
                   ),
                 ),
                 const SizedBox(height: 10),
-                const Text(
-                  "加载中...",
-                  style: TextStyle(
+                Text(
+                  widget.labels.loading,
+                  style: const TextStyle(
                     color: Colors.white70,
                     fontSize: 12,
                     fontWeight: FontWeight.w600,
@@ -1848,6 +2149,9 @@ class __FPanel2State extends State<_FPanel2> {
 
   @override
   Widget build(BuildContext context) {
+    if (widget.hidePanel) {
+      return const SizedBox.shrink();
+    }
     Rect rect = panelRect();
 
     List<Widget> ws = [];
@@ -1913,9 +2217,9 @@ class __FPanel2State extends State<_FPanel2> {
                       size: 64,
                     ),
                     const SizedBox(height: 24),
-                    const Text(
-                      '试看已结束',
-                      style: TextStyle(
+                    Text(
+                      widget.labels.trialEndedTitle,
+                      style: const TextStyle(
                         color: Colors.white,
                         fontSize: 24,
                         fontWeight: FontWeight.bold,
@@ -1923,7 +2227,7 @@ class __FPanel2State extends State<_FPanel2> {
                     ),
                     const SizedBox(height: 12),
                     Text(
-                      '购买后可观看完整视频',
+                      widget.labels.trialEndedSubtitle,
                       style: TextStyle(
                         color: Colors.white.withOpacity(0.7),
                         fontSize: 16,
