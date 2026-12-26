@@ -858,6 +858,7 @@ class __FPanel2State extends State<_FPanel2> {
         _dragLeft = false;
         FVolume.setUIMode(FVolume.neverShowUI);
         FVolume.getVol().then((v) {
+          if (!mounted) return;
           if (!widget.data.contains(FData._fViewPanelVolume)) {
             widget.data.setValue(FData._fViewPanelVolume, v);
           }
@@ -870,6 +871,7 @@ class __FPanel2State extends State<_FPanel2> {
         // left, brightness
         _dragLeft = true;
         FPlugin.screenBrightness().then((v) {
+          if (!mounted) return;
           if (!widget.data.contains(FData._fViewPanelBrightness)) {
             widget.data.setValue(FData._fViewPanelBrightness, v);
           }
@@ -933,16 +935,32 @@ class __FPanel2State extends State<_FPanel2> {
 
   /// 快进视频松手开始跳时间
   void onVideoTimeChangeEnd(double value) {
-    var time = _seekPos.toInt();
-    _currentPos = Duration(milliseconds: time);
-    player.seekTo(time).then((value) {
-      if (!_playing) {
-        player.start();
+    if (_seekPos < 0 || !player.isPlayable()) {
+      if (mounted && _seekPos != -1) {
+        setState(() {
+          _seekPos = -1;
+        });
       }
-    });
-    setState(() {
-      _seekPos = -1;
-    });
+      return;
+    }
+    final maxMs = _duration.inMilliseconds;
+    final rawTime = _seekPos.toInt();
+    final time = maxMs > 0 ? rawTime.clamp(0, maxMs) : max(0, rawTime);
+    _currentPos = Duration(milliseconds: time);
+    player
+        .seekTo(time)
+        .then((_) {
+          if (!mounted) return;
+          if (!_playing) {
+            player.start();
+          }
+        })
+        .catchError((_) {});
+    if (mounted) {
+      setState(() {
+        _seekPos = -1;
+      });
+    }
   }
 
   /// 获取视频当前时间, 如拖动快进时间则显示快进的时间

@@ -1,3 +1,9 @@
+## 1.1.25
+* Serialize Android native `IjkMediaPlayer` lifecycle/control calls (`stop`, `reset`, `release`, `setDataSource`, `prepareAsync`, `start`, `pause`, `setOption`) on a single background executor to prevent `ffp_wait_stop_l` main-thread ANRs and cross-thread state races.
+* Automatically reset, reapply per-source native options, and retry `setDataSource` once when a stale `FFP_MSG_ERROR` transitions native state to error right after `reset()` during rapid episode switching.
+* Stop double-releasing `SurfaceTexture` alongside `SurfaceTextureEntry.release()` in `FPlayer.release()`, and guard native callbacks after release.
+* Guard `panel2` `onVideoTimeChangeEnd` against negative `_seekPos` / non-playable states, check `mounted` in vertical brightness/volume gesture callbacks, and fix the `seekTo` `ArgumentError` message label.
+
 ## 1.1.24
 * Add optional `FPanelLabels` to `fPanelBuilder` so all built-in panel texts can be localized (defaults unchanged).
 * Add three-zone double-tap gestures: left/right zones seek by `doubleTapSeekSeconds` (default 15s, `<= 0` disables) with on-screen hints, center zone toggles play/pause.

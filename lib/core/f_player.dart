@@ -594,7 +594,7 @@ class FPlayer extends ChangeNotifier implements ValueListenable<FValue> {
     if (msec < 0) {
       FLog.e("$this invoke seekTo invalid msec:$msec");
       return Future.error(
-        ArgumentError.value(msec, "speed must be not null and >= 0"),
+        ArgumentError.value(msec, "msec must be not null and >= 0"),
       );
     } else if (!isPlayable()) {
       FLog.e("$this invoke seekTo invalid state:$state");

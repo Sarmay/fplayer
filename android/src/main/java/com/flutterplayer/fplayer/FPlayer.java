@@ -27,6 +27,8 @@ import android.content.res.AssetManager;
 import android.graphics.Bitmap;
 import android.graphics.SurfaceTexture;
 import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.TextUtils;
 import android.util.Log;
 import android.view.Surface;
@@ -43,6 +45,8 @@ import tv.danmaku.ijk.media.player.misc.IMediaDataSource;
 import java.io.*;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class FPlayer implements MethodChannel.MethodCallHandler, IjkEventListener, IMediaPlayer.OnSnapShotListener {
@@ -81,8 +85,12 @@ public class FPlayer implements MethodChannel.MethodCallHandler, IjkEventListene
     private TextureRegistry.SurfaceTextureEntry mSurfaceTextureEntry;
     private SurfaceTexture mSurfaceTexture;
     private Surface mSurface;
-    private boolean mReleased;
+    private volatile boolean mReleased;
     final private boolean mJustSurface;
+    final private Handler mMainHandler = new Handler(Looper.getMainLooper());
+    final private ExecutorService mNativeExecutor;
+    // Accessed only on mNativeExecutor to replay per-source options if setDataSource retries after a stale error.
+    final private Map<Integer, Map<String, Object>> mNativeOptions = new HashMap<>();
 
     FPlayer(@NonNull FEngine engine, boolean justSurface) {
         mEngine = engine;
@@ -93,7 +101,13 @@ public class FPlayer implements MethodChannel.MethodCallHandler, IjkEventListene
             mIjkMediaPlayer = null;
             mEventChannel = null;
             mMethodChannel = null;
+            mNativeExecutor = null;
         } else {
+            mNativeExecutor = Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "fplayer-native-" + mPlayerId);
+                t.setDaemon(true);
+                return t;
+            });
             mIjkMediaPlayer = new IjkMediaPlayer();
             mIjkMediaPlayer.addIjkEventListener(this);
             applyRequiredPlayerOptions();
@@ -154,26 +168,56 @@ public class FPlayer implements MethodChannel.MethodCallHandler, IjkEventListene
         if (mReleased)
             return;
         mReleased = true;
+        final IjkMediaPlayer player = mIjkMediaPlayer;
+        final TextureRegistry.SurfaceTextureEntry entry = mSurfaceTextureEntry;
+        final Surface surface = mSurface;
+        mSurfaceTextureEntry = null;
+        mSurfaceTexture = null;
+        mSurface = null;
         if (!mJustSurface) {
-            handleEvent(PLAYBACK_STATE_CHANGED, end, mState, null);
-            mIjkMediaPlayer.setSurface(null);
-            mIjkMediaPlayer.release();
+            try {
+                handleEvent(PLAYBACK_STATE_CHANGED, end, mState, null, true);
+            } catch (Throwable ignored) {
+            }
+            if (mMethodChannel != null) {
+                mMethodChannel.setMethodCallHandler(null);
+            }
+            if (mEventChannel != null) {
+                mEventChannel.setStreamHandler(null);
+            }
         }
-        if (mSurfaceTextureEntry != null) {
-            mSurfaceTextureEntry.release();
-            mSurfaceTextureEntry = null;
-        }
-        if (mSurfaceTexture != null) {
-            mSurfaceTexture.release();
-            mSurfaceTexture = null;
-        }
-        if (mSurface != null) {
-            mSurface.release();
-            mSurface = null;
-        }
-        if (!mJustSurface) {
-            mMethodChannel.setMethodCallHandler(null);
-            mEventChannel.setStreamHandler(null);
+        final Runnable releaseSurfaces = () -> {
+            if (surface != null) {
+                try {
+                    surface.release();
+                } catch (Throwable ignored) {
+                }
+            }
+            // Only release SurfaceTextureEntry; it owns and releases the underlying SurfaceTexture.
+            if (entry != null) {
+                try {
+                    entry.release();
+                } catch (Throwable ignored) {
+                }
+            }
+        };
+        if (!mJustSurface && player != null && mNativeExecutor != null) {
+            mNativeExecutor.execute(() -> {
+                try {
+                    player.setSurface(null);
+                } catch (Throwable ignored) {
+                }
+                try {
+                    player.release();
+                } catch (Throwable t) {
+                    Log.w("FIJKPLAYER", "player release error", t);
+                } finally {
+                    mMainHandler.post(releaseSurfaces);
+                }
+            });
+            mNativeExecutor.shutdown();
+        } else {
+            releaseSurfaces.run();
         }
     }
 
@@ -236,15 +280,29 @@ public class FPlayer implements MethodChannel.MethodCallHandler, IjkEventListene
     }
 
     private void handleEvent(int what, int arg1, int arg2, Object extra) {
+        handleEvent(what, arg1, arg2, extra, false);
+    }
+
+    private void handleEvent(int what, int arg1, int arg2, Object extra, boolean allowWhenReleased) {
+        if (mReleased && !allowWhenReleased) {
+            return;
+        }
         Map<String, Object> event = new HashMap<>();
 
         switch (what) {
-            case PREPARED:
+            case PREPARED: {
                 event.put("event", "prepared");
-                long duration = mIjkMediaPlayer.getDuration();
+                long duration = 0;
+                try {
+                    if (mIjkMediaPlayer != null) {
+                        duration = mIjkMediaPlayer.getDuration();
+                    }
+                } catch (Throwable ignored) {
+                }
                 event.put("duration", duration);
                 mEventSink.success(event);
                 break;
+            }
             case PLAYBACK_STATE_CHANGED: {
                 if (arg1 == mState) {
                     break;
@@ -319,7 +377,7 @@ public class FPlayer implements MethodChannel.MethodCallHandler, IjkEventListene
                 mEventSink.success(event);
                 break;
             case ERROR:
-                mEventSink.error(String.valueOf(arg1), extra.toString(), arg2);
+                mEventSink.error(String.valueOf(arg1), extra != null ? extra.toString() : "", arg2);
                 break;
             default:
                 // Log.d("FLUTTER", "jonEvent:" + what);
@@ -341,6 +399,9 @@ public class FPlayer implements MethodChannel.MethodCallHandler, IjkEventListene
 
     @Override
     public void onEvent(IjkMediaPlayer ijkMediaPlayer, int what, int arg1, int arg2, Object extra) {
+        if (mReleased) {
+            return;
+        }
         switch (what) {
             case PREPARED:
             case PLAYBACK_STATE_CHANGED:
@@ -362,9 +423,53 @@ public class FPlayer implements MethodChannel.MethodCallHandler, IjkEventListene
     }
 
 
+    private void recordNativeOption(int category, String key, Object value) {
+        if (category == 0 || key == null) {
+            return;
+        }
+        Map<String, Object> catMap = mNativeOptions.get(category);
+        if (catMap == null) {
+            catMap = new HashMap<>();
+            mNativeOptions.put(category, catMap);
+        }
+        catMap.put(key, value);
+    }
+
+    private void reapplyNativeOptions(IjkMediaPlayer player) {
+        for (Map.Entry<Integer, Map<String, Object>> catEntry : mNativeOptions.entrySet()) {
+            int cat = catEntry.getKey();
+            for (Map.Entry<String, Object> optEntry : catEntry.getValue().entrySet()) {
+                String name = optEntry.getKey();
+                Object value = optEntry.getValue();
+                if (value instanceof Long) {
+                    player.setOption(cat, name, (Long) value);
+                } else if (value instanceof String) {
+                    player.setOption(cat, name, (String) value);
+                }
+            }
+        }
+    }
+
+    private void applyDataSource(IjkMediaPlayer player, Context context, Uri uri, boolean openAsset) throws IOException {
+        if (openAsset && context != null) {
+            AssetManager assetManager = context.getAssets();
+            InputStream is = assetManager.open(uri.getPath() != null ? uri.getPath() : "", AssetManager.ACCESS_RANDOM);
+            player.setDataSource(new RawMediaDataSource(is));
+        } else if (context != null) {
+            if (TextUtils.isEmpty(uri.getScheme()) || "file".equals(uri.getScheme())) {
+                String path = uri.getPath() != null ? uri.getPath() : "";
+                IMediaDataSource dataSource = new FileMediaDataSource(new File(path));
+                player.setDataSource(dataSource);
+            } else {
+                player.setDataSource(context, uri);
+            }
+        }
+    }
+
     private void applyOptions(Object options) {
         if (options instanceof Map) {
-            Map optionsMap = (Map) options;
+            final Map optionsMap = (Map) options;
+            final Map<Integer, Map<String, Object>> nativeBatch = new HashMap<>();
             for (Object o : optionsMap.keySet()) {
                 Object option = optionsMap.get(o);
                 if (o instanceof Integer && option instanceof Map) {
@@ -375,9 +480,9 @@ public class FPlayer implements MethodChannel.MethodCallHandler, IjkEventListene
                         if (key instanceof String && cat != 0) {
                             String name = (String) key;
                             if (value instanceof Number) {
-                                mIjkMediaPlayer.setOption(cat, name, ((Number) value).longValue());
+                                nativeBatch.computeIfAbsent(cat, k -> new HashMap<>()).put(name, ((Number) value).longValue());
                             } else if (value instanceof String) {
-                                mIjkMediaPlayer.setOption(cat, name, (String) value);
+                                nativeBatch.computeIfAbsent(cat, k -> new HashMap<>()).put(name, value);
                             }
                         } else if (key instanceof String) {
                             // cat == 0, hostCategory
@@ -390,6 +495,27 @@ public class FPlayer implements MethodChannel.MethodCallHandler, IjkEventListene
                         }
                     }
                 }
+            }
+            if (!nativeBatch.isEmpty() && mNativeExecutor != null && !mReleased) {
+                final IjkMediaPlayer player = mIjkMediaPlayer;
+                mNativeExecutor.execute(() -> {
+                    if (mReleased || player == null) {
+                        return;
+                    }
+                    for (Map.Entry<Integer, Map<String, Object>> catEntry : nativeBatch.entrySet()) {
+                        int cat = catEntry.getKey();
+                        for (Map.Entry<String, Object> optEntry : catEntry.getValue().entrySet()) {
+                            String name = optEntry.getKey();
+                            Object value = optEntry.getValue();
+                            recordNativeOption(cat, name, value);
+                            if (value instanceof Long) {
+                                player.setOption(cat, name, (Long) value);
+                            } else if (value instanceof String) {
+                                player.setOption(cat, name, (String) value);
+                            }
+                        }
+                    }
+                });
             }
         }
     }
@@ -405,12 +531,27 @@ public class FPlayer implements MethodChannel.MethodCallHandler, IjkEventListene
             long viewId = setupSurface();
             result.success(viewId);
         } else if (call.method.equals("setOption")) {
-            Integer category = call.argument("cat");
+            final Integer category = call.argument("cat");
             final String key = call.argument("key");
             if (call.hasArgument("long")) {
                 final Number value = call.argument("long");
                 if (category != null && category != 0) {
-                    mIjkMediaPlayer.setOption(category, key, value != null ? value.longValue() : 0);
+                    final long longVal = value != null ? value.longValue() : 0L;
+                    final IjkMediaPlayer player = mIjkMediaPlayer;
+                    mNativeExecutor.execute(() -> {
+                        if (mReleased || player == null) {
+                            mMainHandler.post(() -> result.success(null));
+                            return;
+                        }
+                        try {
+                            recordNativeOption(category, key, longVal);
+                            player.setOption(category, key, longVal);
+                        } catch (Throwable t) {
+                            Log.w("FIJKPLAYER", "setOption long error", t);
+                        }
+                        mMainHandler.post(() -> result.success(null));
+                    });
+                    return;
                 } else if (category != null) {
                     // cat == 0, hostCategory
                     mHostOptions.addIntOption(key, value != null ? value.intValue() : 0);
@@ -418,7 +559,21 @@ public class FPlayer implements MethodChannel.MethodCallHandler, IjkEventListene
             } else if (call.hasArgument("str")) {
                 final String value = call.argument("str");
                 if (category != null && category != 0) {
-                    mIjkMediaPlayer.setOption(category, key, value);
+                    final IjkMediaPlayer player = mIjkMediaPlayer;
+                    mNativeExecutor.execute(() -> {
+                        if (mReleased || player == null) {
+                            mMainHandler.post(() -> result.success(null));
+                            return;
+                        }
+                        try {
+                            recordNativeOption(category, key, value);
+                            player.setOption(category, key, value);
+                        } catch (Throwable t) {
+                            Log.w("FIJKPLAYER", "setOption str error", t);
+                        }
+                        mMainHandler.post(() -> result.success(null));
+                    });
+                    return;
                 } else if (category != null) {
                     // cat == 0, hostCategory
                     mHostOptions.addStrOption(key, value);
@@ -432,68 +587,152 @@ public class FPlayer implements MethodChannel.MethodCallHandler, IjkEventListene
             result.success(null);
         } else if (call.method.equals("setDataSource")) {
             String url = call.argument("url");
-            Uri uri = Uri.parse(url);
+            Uri parsedUri = Uri.parse(url);
             boolean openAsset = false;
-            if ("asset".equals(uri.getScheme())) {
+            if ("asset".equals(parsedUri.getScheme())) {
                 openAsset = true;
-                String host = uri.getHost();
-                String path = uri.getPath() != null ? uri.getPath().substring(1) : "";
+                String host = parsedUri.getHost();
+                String path = parsedUri.getPath() != null ? parsedUri.getPath().substring(1) : "";
                 String asset = mEngine.lookupKeyForAsset(path, host);
                 if (!TextUtils.isEmpty(asset)) {
-                    uri = Uri.parse(asset);
+                    parsedUri = Uri.parse(asset);
                 }
             }
-            try {
-                Context context = mEngine.context();
-                if (openAsset && context != null) {
-                    AssetManager assetManager = context.getAssets();
-                    InputStream is = assetManager.open(uri.getPath() != null ? uri.getPath() : "", AssetManager.ACCESS_RANDOM);
-                    mIjkMediaPlayer.setDataSource(new RawMediaDataSource(is));
-                } else if (context != null){
-                    if (TextUtils.isEmpty(uri.getScheme()) || "file".equals(uri.getScheme())) {
-                        String path = uri.getPath() != null ? uri.getPath() : "";
-                        IMediaDataSource dataSource = new FileMediaDataSource(new File(path));
-                        mIjkMediaPlayer.setDataSource(dataSource);
+            final Uri uri = parsedUri;
+            final boolean isAsset = openAsset;
+            final Context context = mEngine.context();
+            final IjkMediaPlayer player = mIjkMediaPlayer;
+            mNativeExecutor.execute(() -> {
+                if (mReleased || player == null) {
+                    mMainHandler.post(() -> result.success(null));
+                    return;
+                }
+                try {
+                    if (context != null) {
+                        try {
+                            applyDataSource(player, context, uri, isAsset);
+                        } catch (IllegalStateException firstError) {
+                            // A late FFP_MSG_ERROR from an interrupted stream can land right after ijkmp_reset().
+                            Log.w("FIJKPLAYER", "setDataSource hit IllegalStateException, resetting and retrying once", firstError);
+                            player.reset();
+                            applyRequiredPlayerOptions();
+                            reapplyNativeOptions(player);
+                            applyDataSource(player, context, uri, isAsset);
+                        }
                     } else {
-                        mIjkMediaPlayer.setDataSource(mEngine.context(), uri);
+                        Log.e("FIJKPLAYER", "context null, can't setDataSource");
                     }
-                } else {
-                    Log.e("FIJKPLAYER", "context null, can't setDataSource");
+                    mMainHandler.post(() -> {
+                        if (!mReleased) {
+                            handleEvent(PLAYBACK_STATE_CHANGED, initialized, -1, null);
+                            if (context == null) {
+                                handleEvent(PLAYBACK_STATE_CHANGED, error, -1, null);
+                            }
+                        }
+                        result.success(null);
+                    });
+                } catch (FileNotFoundException e) {
+                    mMainHandler.post(() -> result.error("-875574348", "Local File not found:" + e.getMessage(), null));
+                } catch (IOException e) {
+                    mMainHandler.post(() -> result.error("-1162824012", "Local IOException:" + e.getMessage(), null));
+                } catch (IllegalStateException e) {
+                    mMainHandler.post(() -> result.error("-10000", "IllegalStateException:" + e.getMessage(), null));
                 }
-                handleEvent(PLAYBACK_STATE_CHANGED, initialized, -1, null);
-                if (context == null) {
-                    handleEvent(PLAYBACK_STATE_CHANGED, error, -1, null);
-                }
-                result.success(null);
-            } catch (FileNotFoundException e) {
-                result.error("-875574348", "Local File not found:" + e.getMessage(), null);
-            } catch (IOException e) {
-                result.error("-1162824012", "Local IOException:" + e.getMessage(), null);
-            }
+            });
         } else if (call.method.equals("prepareAsync")) {
-            handleEvent(PLAYBACK_STATE_CHANGED, asyncPreparing, -1, null);
-            mIjkMediaPlayer.prepareAsync();
-            result.success(null);
+            final IjkMediaPlayer player = mIjkMediaPlayer;
+            mNativeExecutor.execute(() -> {
+                if (mReleased || player == null) {
+                    mMainHandler.post(() -> result.success(null));
+                    return;
+                }
+                mMainHandler.post(() -> {
+                    if (!mReleased) {
+                        handleEvent(PLAYBACK_STATE_CHANGED, asyncPreparing, -1, null);
+                    }
+                });
+                try {
+                    player.prepareAsync();
+                    mMainHandler.post(() -> result.success(null));
+                } catch (IllegalStateException e) {
+                    Log.w("FIJKPLAYER", "prepareAsync error", e);
+                    mMainHandler.post(() -> result.error("-10000", "IllegalStateException:" + e.getMessage(), null));
+                }
+            });
         } else if (call.method.equals("start")) {
             final Number resumePosition = call.argument("resumePosition");
-            if (resumePosition != null && resumePosition.longValue() > 0 && mState == paused) {
-                Log.i("FIJKPLAYER", "resume from position " + resumePosition.longValue());
-                mIjkMediaPlayer.seekTo(resumePosition.longValue());
-            }
-            mIjkMediaPlayer.start();
-            result.success(null);
+            final boolean shouldSeek = resumePosition != null && resumePosition.longValue() > 0 && mState == paused;
+            final IjkMediaPlayer player = mIjkMediaPlayer;
+            mNativeExecutor.execute(() -> {
+                if (mReleased || player == null) {
+                    mMainHandler.post(() -> result.success(null));
+                    return;
+                }
+                try {
+                    if (shouldSeek) {
+                        Log.i("FIJKPLAYER", "resume from position " + resumePosition.longValue());
+                        player.seekTo(resumePosition.longValue());
+                    }
+                    player.start();
+                    mMainHandler.post(() -> result.success(null));
+                } catch (IllegalStateException e) {
+                    Log.w("FIJKPLAYER", "start error", e);
+                    mMainHandler.post(() -> result.error("-10000", "IllegalStateException:" + e.getMessage(), null));
+                }
+            });
         } else if (call.method.equals("pause")) {
-            mIjkMediaPlayer.pause();
-            result.success(null);
+            final IjkMediaPlayer player = mIjkMediaPlayer;
+            mNativeExecutor.execute(() -> {
+                if (mReleased || player == null) {
+                    mMainHandler.post(() -> result.success(null));
+                    return;
+                }
+                try {
+                    player.pause();
+                    mMainHandler.post(() -> result.success(null));
+                } catch (IllegalStateException e) {
+                    Log.w("FIJKPLAYER", "pause error", e);
+                    mMainHandler.post(() -> result.error("-10000", "IllegalStateException:" + e.getMessage(), null));
+                }
+            });
         } else if (call.method.equals("stop")) {
-            mIjkMediaPlayer.stop();
-            handleEvent(PLAYBACK_STATE_CHANGED, stopped, -1, null);
-            result.success(null);
+            final IjkMediaPlayer player = mIjkMediaPlayer;
+            mNativeExecutor.execute(() -> {
+                try {
+                    if (player != null) {
+                        player.stop();
+                    }
+                } catch (Throwable t) {
+                    Log.w("FIJKPLAYER", "player stop error", t);
+                } finally {
+                    mMainHandler.post(() -> {
+                        if (!mReleased) {
+                            handleEvent(PLAYBACK_STATE_CHANGED, stopped, -1, null);
+                        }
+                        result.success(null);
+                    });
+                }
+            });
         } else if (call.method.equals("reset")) {
-            mIjkMediaPlayer.reset();
-            applyRequiredPlayerOptions();
-            handleEvent(PLAYBACK_STATE_CHANGED, idle, -1, null);
-            result.success(null);
+            final IjkMediaPlayer player = mIjkMediaPlayer;
+            mNativeExecutor.execute(() -> {
+                try {
+                    mNativeOptions.clear();
+                    if (player != null) {
+                        player.reset();
+                        applyRequiredPlayerOptions();
+                    }
+                } catch (Throwable t) {
+                    Log.w("FIJKPLAYER", "player reset error", t);
+                } finally {
+                    mMainHandler.post(() -> {
+                        if (!mReleased) {
+                            handleEvent(PLAYBACK_STATE_CHANGED, idle, -1, null);
+                        }
+                        result.success(null);
+                    });
+                }
+            });
         } else if (call.method.equals("getCurrentPosition")) {
             long pos = mIjkMediaPlayer.getCurrentPosition();
             result.success(pos);
