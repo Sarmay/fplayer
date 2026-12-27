@@ -1,3 +1,9 @@
+## 1.1.26
+* Upgrade `fplayer-core` to `1.1.0-sarmay.5`:
+  * Fix shared `ByteBuffer` reuse in `SDL_AMediaFormatJava_setBuffer` and split H.264 SPS (`csd-0`) / PPS (`csd-1`) buffers for Android MediaCodec.
+  * Drop backward-PTS out-of-order MediaCodec output frames within the same playback serial when output reordering is disabled.
+  * Prioritize hardware Codec 2.0 (`c2.*`) decoders via `MediaCodecList(REGULAR_CODECS)` and blacklist legacy Huawei/HiSilicon OMX AVC decoders.
+
 ## 1.1.25
 * Serialize Android native `IjkMediaPlayer` lifecycle/control calls (`stop`, `reset`, `release`, `setDataSource`, `prepareAsync`, `start`, `pause`, `setOption`) on a single background executor to prevent `ffp_wait_stop_l` main-thread ANRs and cross-thread state races.
 * Automatically reset, reapply per-source native options, and retry `setDataSource` once when a stale `FFP_MSG_ERROR` transitions native state to error right after `reset()` during rapid episode switching.
