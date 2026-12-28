@@ -47,6 +47,8 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class FPlayer implements MethodChannel.MethodCallHandler, IjkEventListener, IMediaPlayer.OnSnapShotListener {
@@ -86,6 +88,7 @@ public class FPlayer implements MethodChannel.MethodCallHandler, IjkEventListene
     private SurfaceTexture mSurfaceTexture;
     private Surface mSurface;
     private volatile boolean mReleased;
+    private volatile boolean mIgnoringEvents = false;
     final private boolean mJustSurface;
     final private Handler mMainHandler = new Handler(Looper.getMainLooper());
     final private ExecutorService mNativeExecutor;
@@ -168,6 +171,7 @@ public class FPlayer implements MethodChannel.MethodCallHandler, IjkEventListene
         if (mReleased)
             return;
         mReleased = true;
+        mIgnoringEvents = true;
         final IjkMediaPlayer player = mIjkMediaPlayer;
         final TextureRegistry.SurfaceTextureEntry entry = mSurfaceTextureEntry;
         final Surface surface = mSurface;
@@ -218,6 +222,69 @@ public class FPlayer implements MethodChannel.MethodCallHandler, IjkEventListene
             mNativeExecutor.shutdown();
         } else {
             releaseSurfaces.run();
+        }
+    }
+
+    /**
+     * Synchronously (bounded) detaches the native surface and releases the
+     * player during FlutterEngine detachment so Mali/GLES threads cannot touch
+     * a destroyed TextureRegistry mutex after onDetachedFromEngine returns.
+     */
+    void releaseSyncForEngineDetach() {
+        if (mReleased) {
+            return;
+        }
+        mReleased = true;
+        mIgnoringEvents = true;
+        final IjkMediaPlayer player = mIjkMediaPlayer;
+        final TextureRegistry.SurfaceTextureEntry entry = mSurfaceTextureEntry;
+        final Surface surface = mSurface;
+        mSurfaceTextureEntry = null;
+        mSurfaceTexture = null;
+        mSurface = null;
+        if (!mJustSurface) {
+            try {
+                handleEvent(PLAYBACK_STATE_CHANGED, end, mState, null, true);
+            } catch (Throwable ignored) {
+            }
+            if (mMethodChannel != null) {
+                mMethodChannel.setMethodCallHandler(null);
+            }
+            if (mEventChannel != null) {
+                mEventChannel.setStreamHandler(null);
+            }
+        }
+        if (!mJustSurface && player != null && mNativeExecutor != null) {
+            try {
+                Future<?> releaseFuture = mNativeExecutor.submit(() -> {
+                    try {
+                        player.setSurface(null);
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        player.release();
+                    } catch (Throwable t) {
+                        Log.w("FIJKPLAYER", "player detach release error", t);
+                    }
+                });
+                releaseFuture.get(800, TimeUnit.MILLISECONDS);
+            } catch (Throwable t) {
+                Log.w("FIJKPLAYER", "timed out or failed waiting for detach release", t);
+            } finally {
+                mNativeExecutor.shutdown();
+            }
+        }
+        if (surface != null) {
+            try {
+                surface.release();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (entry != null) {
+            try {
+                entry.release();
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -399,7 +466,7 @@ public class FPlayer implements MethodChannel.MethodCallHandler, IjkEventListene
 
     @Override
     public void onEvent(IjkMediaPlayer ijkMediaPlayer, int what, int arg1, int arg2, Object extra) {
-        if (mReleased) {
+        if (mReleased || mIgnoringEvents) {
             return;
         }
         switch (what) {
@@ -622,6 +689,7 @@ public class FPlayer implements MethodChannel.MethodCallHandler, IjkEventListene
                     } else {
                         Log.e("FIJKPLAYER", "context null, can't setDataSource");
                     }
+                    mIgnoringEvents = false;
                     mMainHandler.post(() -> {
                         if (!mReleased) {
                             handleEvent(PLAYBACK_STATE_CHANGED, initialized, -1, null);
@@ -714,6 +782,7 @@ public class FPlayer implements MethodChannel.MethodCallHandler, IjkEventListene
                 }
             });
         } else if (call.method.equals("reset")) {
+            mIgnoringEvents = true;
             final IjkMediaPlayer player = mIjkMediaPlayer;
             mNativeExecutor.execute(() -> {
                 try {

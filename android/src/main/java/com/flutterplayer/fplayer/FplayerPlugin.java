@@ -125,6 +125,20 @@ public class FplayerPlugin implements MethodCallHandler, FlutterPlugin, Activity
 
     @Override
     public void onDetachedFromEngine(@NonNull FlutterPluginBinding binding) {
+        for (int i = 0; i < fPlayers.size(); i++) {
+            FPlayer player = fPlayers.valueAt(i);
+            if (player != null) {
+                player.releaseSyncForEngineDetach();
+            }
+        }
+        fPlayers.clear();
+        if (mEventChannel != null) {
+            mEventChannel.setStreamHandler(null);
+            mEventChannel = null;
+        }
+        mEventSink.setDelegate(null);
+        mBinding = null;
+        mActivity = null;
         mContext = null;
     }
 

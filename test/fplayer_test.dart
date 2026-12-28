@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -385,6 +387,65 @@ void main() {
           'mediacodec': 1,
         });
 
+        await player.release();
+      },
+    );
+
+    test(
+      'ignores orphan idle -> error state change without an exception code',
+      () async {
+        messenger.setMockMethodCallHandler(playerChannel, (call) async => null);
+        final player = FPlayer();
+        await player.id;
+
+        expect(player.state, FState.idle);
+        await _emitPlayerEvent(messenger, eventChannelName, codec, {
+          'event': 'state_change',
+          'new': FState.error.index,
+          'old': FState.idle.index,
+        });
+
+        expect(player.state, FState.idle);
+        await player.release();
+      },
+    );
+
+    test(
+      'suppresses native error callbacks while reset is in progress',
+      () async {
+        final resetCompleter = Completer<void>();
+        messenger.setMockMethodCallHandler(playerChannel, (call) async {
+          if (call.method == 'reset') {
+            await resetCompleter.future;
+          }
+          return null;
+        });
+
+        final player = FPlayer();
+        await player.id;
+        final resetFuture = player.reset();
+        await Future<void>.delayed(Duration.zero);
+
+        await messenger.handlePlatformMessage(
+          eventChannelName,
+          codec.encodeErrorEnvelope(
+            code: '-541478725',
+            message: 'End of file',
+            details: 0,
+          ),
+          (_) {},
+        );
+        await _emitPlayerEvent(messenger, eventChannelName, codec, {
+          'event': 'state_change',
+          'new': FState.error.index,
+          'old': FState.idle.index,
+        });
+
+        resetCompleter.complete();
+        await resetFuture;
+
+        expect(player.state, FState.idle);
+        expect(player.value.exception.code, FException.ok);
         await player.release();
       },
     );

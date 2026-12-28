@@ -1,3 +1,7 @@
+## 1.1.27
+* Synchronously detach surfaces and release native players (with a bounded timeout) in `FplayerPlugin.onDetachedFromEngine` to prevent Mali/GLES destroyed-mutex crashes on engine teardown.
+* Suppress stale native error and state callbacks while `reset()` is in flight until the next `setDataSource`, and ignore orphan `idle -> error` transitions without an exception code.
+
 ## 1.1.26
 * Upgrade `fplayer-core` to `1.1.0-sarmay.5`:
   * Fix shared `ByteBuffer` reuse in `SDL_AMediaFormatJava_setBuffer` and split H.264 SPS (`csd-0`) / PPS (`csd-1`) buffers for Android MediaCodec.

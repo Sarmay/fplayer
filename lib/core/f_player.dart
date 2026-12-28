@@ -75,6 +75,7 @@ class FPlayer extends ChangeNotifier implements ValueListenable<FValue> {
 
   bool _buffering = false;
   bool _seeking = false;
+  bool _resetting = false;
   Duration? _explicitPausePosition;
   final Map<int, Map<String, Object>> _savedOptions =
       <int, Map<String, Object>>{};
@@ -572,20 +573,25 @@ class FPlayer extends ChangeNotifier implements ValueListenable<FValue> {
       _callId += 1;
       int cid = _callId;
       FLog.i("$this invoke reset #$cid");
-      await _channel.invokeMethod("reset").then((_) {
-        FLog.i("$this invoke reset #$cid -> done");
-      });
-      if (_savedOptions.isNotEmpty) {
-        final snapshot = <int, Map<String, dynamic>>{
-          for (final entry in _savedOptions.entries)
-            if (entry.value.isNotEmpty)
-              entry.key: Map<String, dynamic>.from(entry.value),
-        };
-        if (snapshot.isNotEmpty) {
-          await _channel.invokeMethod("applyOptions", snapshot);
+      _resetting = true;
+      try {
+        await _channel.invokeMethod("reset").then((_) {
+          FLog.i("$this invoke reset #$cid -> done");
+        });
+        if (_savedOptions.isNotEmpty) {
+          final snapshot = <int, Map<String, dynamic>>{
+            for (final entry in _savedOptions.entries)
+              if (entry.value.isNotEmpty)
+                entry.key: Map<String, dynamic>.from(entry.value),
+          };
+          if (snapshot.isNotEmpty) {
+            await _channel.invokeMethod("applyOptions", snapshot);
+          }
         }
+        _setValue(FValue.uninitialized().copyWith(fullScreen: value.fullScreen));
+      } finally {
+        _resetting = false;
       }
-      _setValue(FValue.uninitialized().copyWith(fullScreen: value.fullScreen));
     }
   }
 
@@ -677,6 +683,7 @@ class FPlayer extends ChangeNotifier implements ValueListenable<FValue> {
   }
 
   void _eventListener(dynamic event) {
+    if (_resetting) return;
     final Map<dynamic, dynamic> map = event;
     switch (map['event']) {
       case 'prepared':
@@ -706,6 +713,12 @@ class FPlayer extends ChangeNotifier implements ValueListenable<FValue> {
         }
 
         if (fpState != state) {
+          if (fpState == FState.error &&
+              state == FState.idle &&
+              value.exception.code == FException.ok) {
+            FLog.w("$this ignored orphan error state while idle");
+            break;
+          }
           FLog.i("$this state changed to $fpState <= $state");
           FException? fException = (fpState != FState.error)
               ? FException.noException
@@ -787,6 +800,7 @@ class FPlayer extends ChangeNotifier implements ValueListenable<FValue> {
   }
 
   void _errorListener(Object obj) {
+    if (_resetting) return;
     final FException exception = obj is PlatformException
         ? FException.fromPlatformException(obj)
         : FException(FException.unknown, obj.toString());
